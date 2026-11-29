@@ -1560,6 +1560,8 @@ function cncInferNewSetup(program,raw){
 }
 async function cncImportProgramFile(f){
  if(!f)return false;
+ // Preserve the previous named program before replacing the editor contents.
+ await window.cncProgramLibraryFlushAutoSave?.();
  const serial=++cncImportSerial,guard=window.cncAutoUpdate;
  const token=guard?guard.beginImport('program'):null;
  const current=()=>serial===cncImportSerial&&(!guard||guard.acceptImport(token));
@@ -8406,7 +8408,8 @@ async function flushAutoSave(){
 }
 async function autoSaveImported(filename){
  if(!db)return;
- await flushAutoSave();
+ clearTimeout(autoSaveTimer);autoSaveTimer=0;
+ await autoSaveChain.catch(()=>{});
  const id=uid(),name=uniqueName(filename),project=snapshot(id,name);
  const revision=editRevision;
  current=id;selectCurrent();message('Saving imported program…');
@@ -8420,6 +8423,7 @@ async function autoSaveImported(filename){
  }catch(err){dirty=true;message('Import loaded, but local auto-save failed');throw err;}
 }
 window.cncProgramLibraryAutoSaveImported=autoSaveImported;
+window.cncProgramLibraryFlushAutoSave=flushAutoSave;
 function hasUnsaved(){
  if(recovery.ready){const protectedDraft=recovery.checkpoint();return !protectedDraft&&dirty&&!confirm('Recovery storage is unavailable. Discard unsaved changes?');}
  return dirty&&!confirm('Discard unsaved changes to this program?');
@@ -8428,7 +8432,7 @@ async function refresh(){list=await request('readonly',s=>s.getAll());list.sort(
 function selectCurrent(){$('cnc-lib-select').value=current||'';}
 async function openProgram(id){if(busy)return;await flushAutoSave();if(hasUnsaved()){selectCurrent();return;}const p=list.find(x=>x.id===id);if(!p){selectCurrent();return;}busy=true;try{apply(p);}finally{busy=false;}}
 function mark(){if(suppress)return;dirty=true;editRevision++;message('Saving locally…');recovery.noteEdit();scheduleAutoSave();}
-async function save(forceAs=false){if(busy)return;if(window.cncAutoUpdate?.getState().importing)return message('Wait for the import to finish before saving');busy=true;try{
+async function save(forceAs=false){if(busy)return;await flushAutoSave();if(window.cncAutoUpdate?.getState().importing)return message('Wait for the import to finish before saving');busy=true;try{
  let id=current,name=list.find(p=>p.id===id)?.name||'Untitled program';
  if(forceAs||!id||id.startsWith('sample:')){
   const suggested=id.startsWith('sample:')?name+' - My Version':name;
