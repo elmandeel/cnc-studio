@@ -7196,6 +7196,119 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
  // The existing N5/N10 auto-numbering handler continues to work independently.
 })();
 </script>
+<script id="cnc-smart-document-paste">
+(()=>{
+ 'use strict';
+ const editor=document.getElementById('source');
+ if(!editor)return;
+ const codeStart=/^(?:N\s*\d+\b|O\s*\d+\b|[GMT]\s*[+-]?(?:\d|\.\d)|[XYZIJKRFDHSPQLABC]\s*[+-]?(?:\d|\.\d))/i;
+ const numbered=/^N\s*(\d+)\b/i;
+ const header=/^O\s*\d+\s*;?$/i;
+ function cleanup(value){
+  return String(value||'').normalize('NFKC')
+   .replace(/[\uFEFF\u200B-\u200D\u2060]/g,'')
+   .replace(/[\u2212\u2010-\u2015\uFE63]/g,'-')
+   .replace(/\u00A0/g,' ')
+   .replace(/\r\n?|\u2028|\u2029/g,'\n')
+   .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'')
+   .replace(/[ \t]*;[ \t]*(?=(?:N\s*\d+|O\s*\d+|G\s*\d+|M\s*\d+)\b)/gi,';\n');
+ }
+ function tidy(raw){
+  let line=raw.replace(/^\s*(?:(?:[•●▪■◦‣])\s*|(?:\d{1,3}[.)])\s+(?=[NOGMTXYZ]))/i,'').trim();
+  // Preserve machine-readable comments and percent wrappers, but do not
+  // carry Word headings, page numbers or paragraphs into the CNC program.
+  if(!line||line==='%'||/^\(.*\)$/.test(line))return line;
+  if(!codeStart.test(line))return null;
+  // Remove Word's excessive whitespace, not spacing inside CNC comments.
+  const comment=line.indexOf('(');
+  let code=(comment<0?line:line.slice(0,comment)).replace(/\s+/g,' ').trim();
+  const tail=comment<0?'':line.slice(comment).trim();
+  // Packed addresses (G01X10Y20) remain valid; do not modify their values.
+  code=code.toUpperCase();
+  if(!code)return tail||null;
+  if(!header.test(code)){
+   code=window.cncCompleteSemicolonLine?.(code)||code;
+   if(!/;\s*$/.test(code)&&!/^N\s*\d+\s*$/i.test(code)&&
+      !/^\s*G\s*[0123]\s*$/i.test(code)&&
+      !/(?:^|\s)[A-Z]\s*[-+]?\s*$/i.test(code))code+=';';
+  }
+  return (code+(tail?' '+tail:'')).trim();
+ }
+ function sectionBefore(text){
+  let last=0;
+  for(const row of text.split('\n')){
+   const trimmed=row.trim();
+   if(header.test(trimmed))last=0;
+   const m=numbered.exec(trimmed);
+   if(m)last=Number(m[1]);
+  }
+  return last;
+ }
+ function upcomingNumber(after){
+  for(const row of after.split('\n')){
+   const trimmed=row.trim();
+   if(header.test(trimmed))break;
+   const m=numbered.exec(trimmed);
+   if(m)return Number(m[1]);
+  }
+  return null;
+ }
+ function numberMissing(rows,before,after){
+  if(!document.getElementById('cnc-auto-sequence')?.checked)return rows;
+  let prior=sectionBefore(before);
+  for(let i=0;i<rows.length;i++){
+   let row=rows[i];
+   if(header.test(row)){prior=0;continue;}
+   const existing=numbered.exec(row);
+   if(existing){prior=Number(existing[1]);continue;}
+   if(!row||row==='%'||/^\(.*\)$/.test(row))continue;
+   // Next existing N inside this pasted O-program takes priority.
+   let next=null;
+   for(let j=i+1;j<rows.length;j++){
+    if(header.test(rows[j]))break;
+    const m=numbered.exec(rows[j]);
+    if(m){next=Number(m[1]);break;}
+   }
+   if(next===null)next=upcomingNumber(after);
+   const candidate=next!==null?prior+1:Math.floor(prior/5)*5+5;
+   if(next!==null&&candidate>=next)continue; // No safe label in this gap.
+   row='N'+candidate+' '+row;
+   rows[i]=row;prior=candidate;
+  }
+  return rows;
+ }
+ function fromClipboard(event){
+  const data=event.clipboardData;
+  if(!data)return null;
+  let text=data.getData('text/plain');
+  if(text)return text;
+  const html=data.getData('text/html');
+  if(!html)return null;
+  const spaced=html.replace(/<br\s*\/?>/gi,'\n')
+   .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi,'\n')
+   .replace(/<\/(?:td|th)>/gi,'\t');
+  return new DOMParser().parseFromString(spaced,'text/html').body.textContent;
+ }
+ editor.addEventListener('paste',event=>{
+  const raw=fromClipboard(event);
+  if(raw===null||!raw.trim())return;
+  const normalized=cleanup(raw);
+  // Avoid converting arbitrary prose into an empty program. Pure headings
+  // paste normally if no CNC words are present.
+  const candidates=normalized.split('\n').map(tidy).filter(line=>line!==null);
+  const codeRows=candidates.filter(row=>row&&codeStart.test(row));
+  if(!codeRows.length)return;
+  event.preventDefault();
+  const start=editor.selectionStart,end=editor.selectionEnd;
+  const before=editor.value.slice(0,start),after=editor.value.slice(end);
+  const pasted=numberMissing(candidates,before,after).join('\n');
+  editor.setRangeText(pasted,start,end,'end');
+  // One ordinary editor input event triggers preview, validation and
+  // IndexedDB auto-save. Do not reset machine setup or subprogram cursor.
+  editor.dispatchEvent(new Event('input',{bubbles:true,inputType:'insertFromPaste'}));
+ },true);
+})();
+</script>
 <script id="cnc-adjustable-code-font">
 (function(){
   'use strict';
