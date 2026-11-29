@@ -7295,7 +7295,27 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
   const normalized=cleanup(raw);
   // Avoid converting arbitrary prose into an empty program. Pure headings
   // paste normally if no CNC words are present.
-  const candidates=normalized.split('\n').map(tidy).filter(line=>line!==null);
+  // Word/PDF copying frequently inserts an empty paragraph after each
+  // block, or separates the N sequence label from its G-code on another row.
+  // Collapse those physical document paragraphs to one CNC block per line.
+  const cleaned=normalized.split('\n').map(tidy)
+   .filter(line=>line!==null&&line!=='');
+  const candidates=[];
+  for(const line of cleaned){
+   const prior=candidates.length?candidates[candidates.length-1]:null;
+   if(prior&&/^N\s*\d+\s*$/i.test(prior)&&line!=='%'&&!header.test(line)&&!/^\(.*\)$/.test(line)){
+    // A label-only line belongs to its following command. If the following
+    // line got an automatically generated N+1, keep the original N label.
+    const previousNumber=Number(numbered.exec(prior)?.[1]);
+    const nextNumber=numbered.exec(line);
+    if(!nextNumber||Number(nextNumber[1])===previousNumber+1){
+     const body=nextNumber?line.replace(/^N\s*\d+\s*/i,''):line;
+     candidates[candidates.length-1]=prior+' '+body;
+     continue;
+    }
+   }
+   candidates.push(line);
+  }
   const codeRows=candidates.filter(row=>row&&codeStart.test(row));
   if(!codeRows.length)return;
   event.preventDefault();
