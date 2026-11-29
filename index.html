@@ -1588,6 +1588,8 @@ async function cncImportProgramFile(f){
   $('loadstatus').textContent=(loaded===false?'Imported, awaiting correction: ':'Imported ')+f.name+' · tools rebuilt · stock and G54 reset (estimated from toolpath; verify before machining).';
   $('toolstatus').textContent=toolMsg+' | Tool dimensions absent from source use default values and must be checked.';
   $('file').value='';
+  try{await window.cncProgramLibraryAutoSaveImported?.(f.name);}
+  catch(err){console.warn('[CNC Studio] Import auto-save failed:',err);}
   return true;
  }catch(err){if(current())$('loadstatus').textContent='Import error: '+err.message;return false;}
  finally{if(guard)guard.endImport(token);if(serial===cncImportSerial)$('file').value='';}
@@ -7907,6 +7909,8 @@ const $=id=>document.getElementById(id);
 const uid=()=>('p-'+(crypto.randomUUID?.()||Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)));
 const samples=[['face','Face/Mill'],['drill','Drill/Tap · MET 238 CW3'],['sub','Subprogram · Classwork 2']];
 let db=null, list=[], current='', dirty=false, suppress=0, busy=false, editRevision=0;
+let autoSaveTimer=0,autoSaveChain=Promise.resolve(),autoSaveReady=false;
+const autoSaveDelay=650;
 const dataFields=['stockshape','threadsurface','sx','sy','sz','ox','oy','oz'];
 /* CNC Studio local session recovery — scope: integrated program-library IIFE.
    No program-library records are overwritten; only recovery storage is used. */
@@ -8349,14 +8353,81 @@ function apply(p,skipSceneReset=false,recoveryDraft=false){suppress++;try{
  dirty=false;current=p.id||'';editRevision++;
  selectCurrent();message('');recovery.afterApply();
 }
+// Named Programs auto-save, distinct from the recovery-only checkpoints.
+// Writes are serialized to prevent an older snapshot overwriting a newer one.
+function cleanName(name){
+ return String(name||'Untitled program').replace(/[\\/]+/g,'_').trim().slice(0,100)||'Untitled program';
+}
+function uniqueName(name){
+ const base=cleanName(name);let label=base,n=2;
+ while(list.some(p=>p.name.toLowerCase()===label.toLowerCase()))
+  label=base.slice(0,Math.max(1,96-String(n).length))+' ('+(n++)+')';
+ return label;
+}
+function putAuto(project){
+ const task=autoSaveChain.catch(()=>{}).then(()=>request('readwrite',store=>store.put(project)));
+ autoSaveChain=task;
+ return task;
+}
+async function autoSaveNow(){
+ clearTimeout(autoSaveTimer);autoSaveTimer=0;
+ if(!autoSaveReady||!db||suppress||window.cncAutoUpdate?.getState?.().importing)return;
+ if(!current&&!$('source').value.trim())return;
+ const prior=current,original=list.find(p=>p.id===prior),fromSample=prior.startsWith('sample:');
+ const id=(!prior||fromSample)?uid():prior;
+ const name=fromSample?uniqueName((original?.name||'Sample')+' - My Version'):
+  original?.name||'Untitled program';
+ const project=snapshot(id,name),revision=editRevision;
+ if(id!==current){current=id;selectCurrent();}
+ message('Saving locally…');
+ try{
+  await putAuto(project);
+  const index=list.findIndex(p=>p.id===id);
+  if(index<0)list.push(project);else list[index]=project;
+  if(current===id){
+   dirty=editRevision!==revision;
+   await refresh();
+   message(dirty?'Saving changes…':'Saved locally');
+   if(dirty)scheduleAutoSave();
+  }
+ }catch(err){
+  if(current===id){dirty=true;message('Auto-save failed — use Save or Backup');}
+  console.warn('[CNC Studio] Program auto-save failed:',err);
+ }
+}
+function scheduleAutoSave(){
+ if(!autoSaveReady||suppress)return;
+ clearTimeout(autoSaveTimer);
+ autoSaveTimer=setTimeout(()=>{void autoSaveNow();},autoSaveDelay);
+}
+async function flushAutoSave(){
+ if(autoSaveTimer){clearTimeout(autoSaveTimer);autoSaveTimer=0;await autoSaveNow();}
+ await autoSaveChain.catch(()=>{});
+}
+async function autoSaveImported(filename){
+ if(!db)return;
+ await flushAutoSave();
+ const id=uid(),name=uniqueName(filename),project=snapshot(id,name);
+ const revision=editRevision;
+ current=id;selectCurrent();message('Saving imported program…');
+ try{
+  await putAuto(project);
+  list.push(project);
+  dirty=editRevision!==revision;
+  await refresh();
+  message(dirty?'Saving changes…':'Saved locally');
+  if(dirty)scheduleAutoSave();
+ }catch(err){dirty=true;message('Import loaded, but local auto-save failed');throw err;}
+}
+window.cncProgramLibraryAutoSaveImported=autoSaveImported;
 function hasUnsaved(){
  if(recovery.ready){const protectedDraft=recovery.checkpoint();return !protectedDraft&&dirty&&!confirm('Recovery storage is unavailable. Discard unsaved changes?');}
  return dirty&&!confirm('Discard unsaved changes to this program?');
 }
 async function refresh(){list=await request('readonly',s=>s.getAll());list.sort((a,b)=>a.name.localeCompare(b.name));const sel=$('cnc-lib-select');if(!sel)return;sel.replaceChildren(new Option('New / unsaved',''));for(const p of list)sel.add(new Option(p.name,p.id));selectCurrent();}
 function selectCurrent(){$('cnc-lib-select').value=current||'';}
-async function openProgram(id){if(busy)return;if(hasUnsaved()){selectCurrent();return;}const p=list.find(x=>x.id===id);if(!p){selectCurrent();return;}busy=true;try{apply(p);}finally{busy=false;}}
-function mark(){if(suppress)return;dirty=true;editRevision++;message('Unsaved changes');recovery.noteEdit();}
+async function openProgram(id){if(busy)return;await flushAutoSave();if(hasUnsaved()){selectCurrent();return;}const p=list.find(x=>x.id===id);if(!p){selectCurrent();return;}busy=true;try{apply(p);}finally{busy=false;}}
+function mark(){if(suppress)return;dirty=true;editRevision++;message('Saving locally…');recovery.noteEdit();scheduleAutoSave();}
 async function save(forceAs=false){if(busy)return;if(window.cncAutoUpdate?.getState().importing)return message('Wait for the import to finish before saving');busy=true;try{
  let id=current,name=list.find(p=>p.id===id)?.name||'Untitled program';
  if(forceAs||!id||id.startsWith('sample:')){
@@ -8369,14 +8440,14 @@ async function save(forceAs=false){if(busy)return;if(window.cncAutoUpdate?.getSt
  await request('readwrite',s=>s.put(saved));
  current=id;dirty=editRevision!==revision;await refresh();message(dirty?'Unsaved changes':'Saved locally');recovery.touch();
  }finally{busy=false;}}
-async function newProgram(){if(busy||hasUnsaved())return;apply({id:'',name:'New program',code:'',settings:{stockshape:'rect',threadsurface:'auto',sx:'60',sy:'60',sz:'15',ox:'30',oy:'30',oz:'0'},tools:[{number:1,type:'Flat end mill',diameter:10,fluteLength:20,angle:90,pitch:1,tipDiameter:0}]});message('New program');}
-async function rename(){if(busy)return;if(!current||current.startsWith('sample:'))return message('Save a copy of this sample to rename it');const p=list.find(x=>x.id===current);if(!p)return;const entered=prompt('Rename program:',p.name);if(!entered?.trim())return;p.name=entered.trim().slice(0,100);p.updatedAt=new Date().toISOString();await request('readwrite',s=>s.put(p));await refresh();message('Renamed');}
+async function newProgram(){if(busy)return;await flushAutoSave();if(hasUnsaved())return;apply({id:'',name:'New program',code:'',settings:{stockshape:'rect',threadsurface:'auto',sx:'60',sy:'60',sz:'15',ox:'30',oy:'30',oz:'0'},tools:[{number:1,type:'Flat end mill',diameter:10,fluteLength:20,angle:90,pitch:1,tipDiameter:0}]});message('New program');}
+async function rename(){if(busy)return;await flushAutoSave();if(!current||current.startsWith('sample:'))return message('Save a copy of this sample to rename it');const p=list.find(x=>x.id===current);if(!p)return;const entered=prompt('Rename program:',p.name);if(!entered?.trim())return;p.name=entered.trim().slice(0,100);p.updatedAt=new Date().toISOString();await request('readwrite',s=>s.put(p));await refresh();message('Renamed');}
 async function duplicate(){await save(true);}
-async function remove(){if(busy||!current)return;if(current.startsWith('sample:'))return message('Built-in samples cannot be deleted');if(!confirm('Delete this saved program from this browser?'))return;await request('readwrite',s=>s.delete(current));current='';await refresh();await newProgram();message('Deleted saved program');}
+async function remove(){if(busy||!current)return;await flushAutoSave();if(current.startsWith('sample:'))return message('Built-in samples cannot be deleted');if(!confirm('Delete this saved program from this browser?'))return;await request('readwrite',s=>s.delete(current));current='';await refresh();await newProgram();message('Deleted saved program');}
 function downloadFile(filename,content,type){const blob=new Blob([content],{type});const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 function exportNC(){const p=snapshot(current,'');const name=(list.find(x=>x.id===current)?.name||'New Program').replace(/[^a-z0-9_.-]+/gi,'_');downloadFile(name+'.nc',p.code,'text/plain');}
 function backupJSON(){const p=snapshot(current,list.find(x=>x.id===current)?.name||'New Program');downloadFile('cnc-studio-project.json',JSON.stringify(p,null,2),'application/json');}
-async function importProgram(file){if(!file||busy||hasUnsaved())return;
+async function importProgram(file){if(!file||busy)return;await flushAutoSave();if(hasUnsaved())return;
  if(/\.json$/i.test(file.name)){
   const revision=editRevision,guard=window.cncAutoUpdate,token=guard?.beginImport('program');
   try{
@@ -8384,14 +8455,15 @@ async function importProgram(file){if(!file||busy||hasUnsaved())return;
    if(revision!==editRevision||(guard&&!guard.acceptImport(token)))return message('Import cancelled because the program changed');
    if(!p||typeof p.code!=='string'||!Array.isArray(p.tools)||!p.settings||typeof p.settings!=='object'||Array.isArray(p.settings))throw Error('Not a compatible CNC Studio project backup');
    guard?.endImport(token);p.id='';apply(p);
+   await autoSaveImported(p.name||file.name);
   }finally{guard?.endImport(token);}
  }else{
   // Reuse CNC Studio's document extraction, tool hints, setup inference and import guard.
   const imported=await cncImportProgramFile(file);
   if(!imported){message($('loadstatus')?.textContent||'Import cancelled');return;}
-  current='';selectCurrent();
+  // cncImportProgramFile already saved and selected the imported program.
  }
- mark();message('Imported — Save to keep in this browser');}
+}
 function captureBuiltInSample(kind){if(kind==='drill')cncLoadDrillTest();else cncLoadSample(kind);const p=snapshot('sample:'+kind,samples.find(([k])=>k===kind)[1]);p.builtin=true;return p;}
 async function seedSamples(){const currentIds=new Set(list.map(p=>p.id));if(samples.every(([kind])=>currentIds.has('sample:'+kind)))return;
  message('Preparing built-in samples…');
@@ -8487,6 +8559,8 @@ async function start(){const src=$('source'),picker=document.querySelector('.cnc
  await refresh();await seedSamples();
  message(dirty?'Unsaved changes':'New program');
  await recovery.start();
+ autoSaveReady=true;
+ if(dirty&&$('source').value.trim())scheduleAutoSave();
 }
 // Imported files begin with uncut stock, playback at the start and a fresh
 // 3D camera. Never run this on ordinary editor changes or subprogram edits.
