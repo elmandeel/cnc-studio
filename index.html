@@ -7304,13 +7304,9 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
   for(const line of cleaned){
    const prior=candidates.length?candidates[candidates.length-1]:null;
    if(prior&&/^N\s*\d+\s*$/i.test(prior)&&line!=='%'&&!header.test(line)&&!/^\(.*\)$/.test(line)){
-    // A label-only line belongs to its following command. If the following
-    // line got an automatically generated N+1, keep the original N label.
-    const previousNumber=Number(numbered.exec(prior)?.[1]);
-    const nextNumber=numbered.exec(line);
-    if(!nextNumber||Number(nextNumber[1])===previousNumber+1){
-     const body=nextNumber?line.replace(/^N\s*\d+\s*/i,''):line;
-     candidates[candidates.length-1]=prior+' '+body;
+    // Only join an unnumbered continuation. A pasted N label may be a branch target.
+    if(!numbered.test(line)){
+     candidates[candidates.length-1]=prior+' '+line;
      continue;
     }
    }
