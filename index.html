@@ -780,6 +780,23 @@ const sanitize=r=>{
  return {number,type:r.type,diameter,angle,fluteLength,pitch,tipDiameter,compRadius,compMode};
 };
 function snapshotDraft(){return records.map(copyRecord);}
+// Draft recovery is separate from validated saved-project import. Keep incomplete
+// numeric tool fields and removed-tool IDs; the normal simulator validates them.
+function snapshotRecovery(){return {records:snapshotDraft(),removed:[...removedNumbers]};}
+function restoreRecovery(snapshot){
+ const incoming=Array.isArray(snapshot?.records)?snapshot.records:[];
+ records=incoming.map(r=>{
+  if(!r||typeof r!=='object'||!TYPES.includes(r.type))throw Error('Invalid recovery tool type');
+  const draft={type:r.type,compMode:'auto'};
+  for(const key of ['number','diameter','fluteLength','angle','pitch','tipDiameter','compRadius']){
+   draft[key]=typeof r[key]==='number'&&Number.isFinite(r[key])?r[key]:NaN;
+  }
+  return draft;
+ });
+ removedNumbers.clear();for(const n of snapshot?.removed||[])if(Number.isInteger(n)&&n>=1&&n<=9999)removedNumbers.add(n);
+ renderRows();notify('import');
+}
+
 function restoreSnapshot(snapshot){
  const incoming=Array.isArray(snapshot)?snapshot:[];
  const validated=incoming.map(r=>sanitize({type:'Other',angle:90,fluteLength:20,pitch:1,tipDiameter:0,...r}));
@@ -1031,7 +1048,7 @@ records=seed();commit();renderRows();
 
 
 function clearForImport(){records=[];removedNumbers.clear();renderRows();}
- window.cncTools={restoreSnapshot,clearForImport,collect,ensure,name,resetExample,setDrillingTestTools,setClasswork2,setClasswork2023,mergeFromDocument,extractToolHints,snapshotDraft,validate,commit,validateProgram,get:number=>{const r=committedRecords.find(t=>t.number===Number(number));return r?{...r}:null;}};
+ window.cncTools={snapshotRecovery,restoreRecovery,restoreSnapshot,clearForImport,collect,ensure,name,resetExample,setDrillingTestTools,setClasswork2,setClasswork2023,mergeFromDocument,extractToolHints,snapshotDraft,validate,commit,validateProgram,get:number=>{const r=committedRecords.find(t=>t.number===Number(number));return r?{...r}:null;}};
 })();
 </script>
 <script>
@@ -1080,6 +1097,15 @@ $('source').value='';
 let cncHeightRevision=0;let steps=[],cursor=0,phase=1,running=false,raf=null,az=-2.35619449,el=.67,zoom=1,drag=null,stock={x:60,y:60,z:8},origin={x:0,y:0,z:0},diam={},nx=140,ny=140,h=new Float32Array(nx*ny),warnings=[];
 // Screen-space camera pan is independent of CNC coordinates and render resolution.
 const cnc3DNavigation={mode:'rotate',panX:0,panY:0};
+// Presentation state only. Recovery cannot mutate the machining engine.
+window.cncRecoveryCamera={
+ capture:()=>({az,el,zoom,panX:cnc3DNavigation.panX,panY:cnc3DNavigation.panY,mode:cnc3DNavigation.mode}),
+ restore(c){if(Number.isFinite(c.az))az=c.az;if(Number.isFinite(c.el))el=c.el;
+  if(Number.isFinite(c.zoom)&&c.zoom>0)zoom=c.zoom;
+  if(Number.isFinite(c.panX))cnc3DNavigation.panX=c.panX;if(Number.isFinite(c.panY))cnc3DNavigation.panY=c.panY;
+ }
+};
+
 function cncPan3D(canvas,dx,dy){
  if(!Number.isFinite(dx)||!Number.isFinite(dy))return;
  const rect=canvas.getBoundingClientRect();
@@ -7882,6 +7908,248 @@ const uid=()=>('p-'+(crypto.randomUUID?.()||Date.now().toString(36)+'-'+Math.ran
 const samples=[['face','Face/Mill'],['drill','Drill/Tap · MET 238 CW3'],['sub','Subprogram · Classwork 2']];
 let db=null, list=[], current='', dirty=false, suppress=0, busy=false, editRevision=0;
 const dataFields=['stockshape','threadsurface','sx','sy','sz','ox','oy','oz'];
+/* CNC Studio local session recovery — scope: integrated program-library IIFE.
+   No program-library records are overwritten; only recovery storage is used. */
+const recovery=(()=>{
+ const VERSION=1, KEY='cnc-studio-recovery-v1', DB='cnc-studio-recovery-v1', STORE='session', LIMIT=10;
+ const writer=uid(), editor=$('source');
+ let ready=false, touched=false, applying=false, dbPromise=null, db=null, timer=0, polling=0;
+ let state={version:VERSION,latest:null,history:[]}, fingerprint='', lastCheckpoint=0;
+ let persistedKey='', journalKey='', saving=false, queued=false, lastError='', warned=false;
+ let status=null, dialog=null, historyList=null, displayMessage='', startupInitialized=false;
+ const valid=(x)=>x&&x.version===VERSION&&Array.isArray(x.history);
+ const validDraft=(x)=>x&&typeof x.key==='string'&&Number.isFinite(x.time)&&x.project&&
+  typeof x.project.code==='string'&&x.project.settings&&typeof x.project.settings==='object'&&!Array.isArray(x.project.settings)&&Array.isArray(x.project.tools);
+ const rank=(a,b)=>a.time-b.time||a.key.localeCompare(b.key);
+ function sameProject(a,b){if(!a||!b)return false;const x=a.project,y=b.project;return x.id===y.id&&x.code===y.code&&JSON.stringify([x.settings,x.tools,x.recoveryTools])===JSON.stringify([y.settings,y.tools,y.recoveryTools]);}
+ function useful(s){return validDraft(s)&&(s.project.code.trim()||s.project.id||s.dirty);}
+ function compact(items,latest){
+  const out=[];for(const x of items.filter(useful).sort((a,b)=>rank(b,a))){
+   if(x.key===latest?.key||out.some(y=>y.key===x.key||sameProject(y,x)))continue;
+   out.push(x);if(out.length===LIMIT)break;
+  }return out;
+ }
+ function merge(a,b){
+  a=valid(a)?a:{latest:null,history:[]};b=valid(b)?b:{latest:null,history:[]};
+  const candidates=[a.latest,b.latest].filter(validDraft).sort((x,y)=>rank(y,x));
+  const latest=candidates[0]||null, other=candidates[1];
+  // Different tabs may be editing distinct drafts. Preserve the displaced
+  // draft, but avoid archiving every ordinary keystroke from the same tab.
+  const extra=other&&latest.writer!==other.writer&&!sameProject(latest,other)?[other]:[];
+  return {version:VERSION,latest,history:compact([...a.history,...b.history,...extra],null)};
+ }
+ function readJournal(){try{const x=JSON.parse(localStorage.getItem(KEY)||'null');return valid(x)?x:null;}catch(_){return null;}}
+ function setStatus(text,problem=false){
+  if(!status)return;status.textContent=text;status.dataset.problem=String(problem);
+  status.title=problem?'Local recovery storage is not confirmed. Save or export your program.':'Automatic recovery is local to this browser; use Save or Backup project for permanent copies.';
+ }
+ function confirmKey(){return state.latest?.key||'';}
+ function isDurable(){const key=confirmKey();return !!key&&(journalKey===key||persistedKey===key);}
+ function beforeUnload(e){
+  if(!applying&&ready&&!suppress)captureNow(false,false);
+  if(!isDurable()&&state.latest){e.preventDefault();e.returnValue='';}
+ }
+ function updateStatus(){
+  const key=confirmKey();const durable=isDurable();
+  if(state.latest&& !durable && !warned){window.addEventListener('beforeunload',beforeUnload);warned=true;}
+  if((!state.latest||durable)&&warned){window.removeEventListener('beforeunload',beforeUnload);warned=false;}
+  if(!state.latest){setStatus('Recovery ready');return;}
+  if(durable){setStatus(displayMessage||(lastError?'Draft autosaved (local fallback)':'Draft autosaved'));return;}
+  setStatus(lastError?'Recovery not saved — use Save or Backup':'Saving recovery…',!!lastError);
+ }
+ function journal(){
+  try{localStorage.setItem(KEY,JSON.stringify(state));journalKey=confirmKey();lastError='';return true;}
+  catch(e){lastError=e?.message||'Local storage unavailable';return false;}
+ }
+ function openDB(){
+  if(db)return Promise.resolve(db);
+  if(dbPromise)return dbPromise;
+  dbPromise=new Promise((resolve,reject)=>{
+   let request;try{request=indexedDB.open(DB,1);}catch(e){reject(e);return;}
+   request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains(STORE))request.result.createObjectStore(STORE);};
+   request.onerror=()=>reject(request.error||Error('Recovery database unavailable'));
+   request.onblocked=()=>reject(Error('Recovery database blocked'));
+   request.onsuccess=()=>{db=request.result;db.onversionchange=()=>{db.close();db=null;dbPromise=null;};resolve(db);};
+  }).catch(e=>{dbPromise=null;throw e;});
+  return dbPromise;
+ }
+ async function readDB(){const database=await openDB();return new Promise((resolve,reject)=>{
+  const tx=database.transaction(STORE,'readonly'), req=tx.objectStore(STORE).get('workspace');
+  tx.oncomplete=()=>resolve(req.result);tx.onabort=tx.onerror=()=>reject(tx.error||Error('Recovery read failed'));
+ });}
+ async function writeDB(candidate){const database=await openDB();return new Promise((resolve,reject)=>{
+  const tx=database.transaction(STORE,'readwrite'), store=tx.objectStore(STORE),req=store.get('workspace');let combined;
+  req.onsuccess=()=>{combined=merge(req.result,candidate);store.put(combined,'workspace');};
+  tx.oncomplete=()=>resolve(combined);tx.onabort=tx.onerror=()=>reject(tx.error||Error('Recovery write failed'));
+ });}
+ async function flush(){
+  if(timer){clearTimeout(timer);timer=0;}
+  if(saving){queued=true;return;}if(!state.latest)return;
+  saving=true;const candidate=state;
+  try{const written=await writeDB(candidate);persistedKey=written?.latest?.key||'';lastError='';
+   // Merge histories from another tab, but do not replace this tab's working
+   // snapshot with another tab's newer data while editing.
+   if(state.latest?.key===candidate.latest?.key&&written?.latest?.key===candidate.latest?.key){state=written;}
+  }catch(e){lastError=e?.message||'IndexedDB unavailable';}
+  finally{saving=false;updateStatus();if(queued){queued=false;void flush();}}
+ }
+ function schedule(){if(timer)clearTimeout(timer);timer=setTimeout(()=>{timer=0;void flush();},400);}
+ function capture(){
+  const project=snapshot(current,list.find(p=>p.id===current)?.name||'Unsaved program');
+  delete project.updatedAt;
+  project.recoveryTools=window.cncTools?.snapshotRecovery?.()||{records:project.tools,removed:[]};
+  const auto=window.cncAutoUpdate?.getState?.()||{};
+  let block=null;
+  if(!auto.dirty&&!auto.error&&!auto.importing&&typeof steps!=='undefined'&&typeof cursor!=='undefined'){
+   const drawn=Number.isFinite(window.__renderN)?window.__renderN:cursor;
+   const fraction=Number.isFinite(window.__renderF)?window.__renderF:1;
+   const count=Math.max(0,Math.min(steps.length,cursor,drawn-(fraction<1?1:0)));
+   const last=steps[count-1];block={count,total:steps.length,n:last?.n??null,code:last?.code??null,line:last?.sourceLine??null};
+  }
+  const ws=$('workspaces');
+  const ui={view:ws?.classList.contains('cnc-split-view')?'split':ws?.classList.contains('focus-2d')?'2d':'3d',
+   theme:document.documentElement.dataset.cncTheme==='light'?'light':'dark',
+   editor:{start:editor.selectionStart,end:editor.selectionEnd,direction:editor.selectionDirection,top:editor.scrollTop,left:editor.scrollLeft},
+   resolution:$('resolution')?.value,speed:$('speed')?.value,autoSequence:$('cnc-auto-sequence')?.checked,
+   camera:{...(window.cncRecoveryCamera?.capture?.()||{}),selected:document.querySelector('[data-camera].selected')?.dataset.camera||'iso'},
+   twoD:{zoom:window.cnc2DZoom,x:window.cnc2DPanX,y:window.cnc2DPanY},
+   grid2:$('grid2')?.classList.contains('selected'),grid3:$('grid3')?.classList.contains('selected')};
+  return {project,dirty,block,ui};
+ }
+ function archive(draft){if(!useful(draft))return;state={...state,history:compact([draft,...state.history],null)};lastCheckpoint=Date.now();}
+ function captureNow(checkpoint=false,force=false){
+  if(applying||suppress||window.cncAutoUpdate?.getState?.().importing)return false;
+  if(!ready&&!touched&&!force)return false;
+  const value=capture(),sig=JSON.stringify(value),remote=readJournal();
+  // Snapshot only meaningful work, not the empty first-launch default. Once
+  // a session exists, intentionally blank New Program is a valid latest draft.
+  if(!state.latest&&!remote?.latest&&!value.project.code&&!value.dirty&&!force)return true;
+  let changed=sig!==fingerprint||!state.latest;
+  if(changed){
+   const previous=state.latest;
+   state=merge(state,remote);
+   const next={...value,key:uid(),writer,time:Math.max(Date.now(),(state.latest?.time||0)+1)};
+   // A full clear or major replacement is recoverable even for input methods
+   // that do not fire beforeinput (e.g. some programmatic editor actions).
+   if(state.latest&&state.latest.writer!==writer&&!sameProject(state.latest,next))archive(state.latest);
+   if(previous&&previous.project.code.trim()&&(!next.project.code.trim()||previous.project.code.length-next.project.code.length>=32))archive(previous);
+   // A periodic checkpoint preserves earlier meaningful versions, not every key.
+   if(previous&&!sameProject(previous,next)&&Date.now()-lastCheckpoint>=30000)archive(previous);
+   state={...state,latest:next};fingerprint=sig;displayMessage='';
+  }else if(checkpoint){state=merge(state,remote);}
+  if(checkpoint){
+   // Capture the exact visible draft, even if another tab just wrote its own.
+   if(state.latest?.writer!==writer&&changed===false){
+    const next={...value,key:uid(),writer,time:Math.max(Date.now(),(state.latest?.time||0)+1)};
+    state={...state,latest:next};fingerprint=sig;
+   }
+   archive(state.latest);
+  }
+  if(changed||checkpoint||force){journal();schedule();updateStatus();}
+  return isDurable()||!state.latest;
+ }
+ function noteEdit(){if(applying||suppress)return;touched=true;captureNow(false,false);}
+ function afterApply(){if(applying||suppress)return;if(ready||startupInitialized){touched=true;captureNow(false,true);}}
+ function restoreView(ui){
+  if(!ui)return;
+  const toggle=$('cnc-theme-toggle');if(toggle&&ui.theme&&document.documentElement.dataset.cncTheme!==ui.theme)toggle.click();
+  const ws=$('workspaces');if(ws){
+   const actual=ws.classList.contains('cnc-split-view')?'split':ws.classList.contains('focus-2d')?'2d':'3d';
+   if(actual!==ui.view){if(ui.view==='split')$('cnc-split-view')?.click();else document.querySelector('[data-layout="'+(ui.view==='2d'?'2d':'3d')+'"]')?.click();}
+  }
+  const c=ui.camera;if(c){
+   const cameraName=['iso','top','front','right','bottom'].includes(c.selected)?c.selected:'iso';
+   document.querySelector('[data-camera="'+cameraName+'"]')?.click();
+   window.cncRecoveryCamera?.restore?.(c);
+   $(c.mode==='pan'?'cnc-3d-pan':'cnc-3d-rotate')?.click();
+  }
+  if(ui.twoD){if(Number.isFinite(ui.twoD.zoom)&&ui.twoD.zoom>0)window.cnc2DZoom=ui.twoD.zoom;
+   if(Number.isFinite(ui.twoD.x))window.cnc2DPanX=ui.twoD.x;if(Number.isFinite(ui.twoD.y))window.cnc2DPanY=ui.twoD.y;}
+  for(const id of ['grid2','grid3'])if(typeof ui[id]==='boolean'&&$(id)?.classList.contains('selected')!==ui[id])$(id)?.click();
+  try{window.cnc2DRedraw?.();window.CNCStudioView?.redraw?.();}catch(_){}
+  if(ui.editor){const len=editor.value.length;const e=ui.editor;
+   editor.setSelectionRange(Math.max(0,Math.min(len,Number(e.start)||0)),Math.max(0,Math.min(len,Number(e.end)||0)),e.direction==='backward'?'backward':'forward');
+   editor.scrollTop=Number(e.top)||0;editor.scrollLeft=Number(e.left)||0;
+  }
+ }
+ function restoreDraft(s){
+  if(!validDraft(s))throw Error('Invalid recovery snapshot');
+  applying=true;try{
+   const p=JSON.parse(JSON.stringify(s.project));if(p.id&&!list.some(x=>x.id===p.id))p.id='';
+   const ui=s.ui||{};if($('resolution')&&['160','220','320'].includes(ui.resolution))$('resolution').value=ui.resolution;
+   if($('speed')&&ui.speed!==undefined){$('speed').value=ui.speed;$('speed').dispatchEvent(new Event('input',{bubbles:true}));}
+   if($('cnc-auto-sequence')&&typeof ui.autoSequence==='boolean')$('cnc-auto-sequence').checked=ui.autoSequence;
+   apply(p,false,true);
+   // Invalid or incomplete text is preserved verbatim. Never resume old/stale
+   // simulation geometry or automatically restart playback.
+   const auto=window.cncAutoUpdate?.getState?.()||{}, b=s.block;
+   if(b&&!auto.dirty&&!auto.error&&!auto.importing&&typeof steps!=='undefined'&&typeof jump==='function'){
+    const last=steps[b.count-1];if(Number.isInteger(b.count)&&b.count>=0&&b.count<=steps.length&&steps.length===b.total&&
+     (b.count===0||(last?.n===b.n&&last?.code===b.code&&last?.sourceLine===b.line)))jump(b.count);
+   }
+   if(typeof stop==='function')stop();restoreView(ui);const saved=list.find(x=>x.id===p.id);
+   const differs=saved&&(saved.code!==p.code||JSON.stringify(saved.settings)!==JSON.stringify(p.settings)||JSON.stringify(saved.tools)!==JSON.stringify(p.tools));
+   dirty=!!s.dirty||!!differs||(!p.id&&!!p.code);
+   message(dirty?'Unsaved changes':'');
+  }finally{applying=false;}
+ }
+ function closeDialog(){if(dialog?.open){if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');}}
+ function showHistory(){
+  if(!ready)return;captureNow(false,false);const fromJournal=readJournal();if(fromJournal){const combined=merge(state,fromJournal);state={...state,history:compact([...combined.history,combined.latest].filter(Boolean),state.latest)};}
+  historyList.replaceChildren();const entries=compact([...(state.history||[])],state.latest);
+  if(!entries.length)historyList.append(el('p',{class:'small'},'No earlier recovery snapshots yet.'));
+  for(const s of entries){const row=el('button',{type:'button',class:'btn cnc-recovery-entry'});
+   const head=el('strong',{},s.project.name||'Unsaved program');const when=el('span',{class:'small'},new Date(s.time).toLocaleString()+' · '+s.project.code.split(/\r?\n/).length+' lines');
+   const preview=el('span',{class:'small'},s.project.code.trim().split(/\r?\n/).slice(0,2).join(' ').slice(0,110));row.append(head,when,preview);
+   row.addEventListener('click',()=>{if(!captureNow(true,true)&&!confirm('Recovery storage is unavailable. Restore this snapshot anyway?'))return;
+    try{restoreDraft(s);closeDialog();fingerprint='';captureNow(false,true);displayMessage='Recovery restored';updateStatus();}
+    catch(e){setStatus('Recovery failed — '+e.message,true);}
+   });historyList.append(row);
+  }
+  if(!dialog.open){if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');}
+ }
+ function install(bar){
+  status=el('span',{id:'cnc-recovery-status',class:'small',role:'status','aria-live':'polite'},'Opening recovery…');bar.append(status);
+  const style=el('style',{},`#cnc-recovery-status{flex-basis:100%;min-height:1.25em;color:var(--muted)}#cnc-recovery-status[data-problem="true"]{color:#ffb78f;font-weight:600}html[data-cnc-theme="light"] #cnc-recovery-status[data-problem="true"]{color:#9c3d10}#cnc-recovery-dialog{background:var(--pane);color:var(--ink);border:1px solid var(--edge);border-radius:12px;padding:16px;width:min(440px,calc(100vw - 24px));max-height:80vh;overflow:auto}#cnc-recovery-dialog::backdrop{background:rgba(0,0,0,.5)}#cnc-recovery-dialog h2{font-size:17px;margin:0 0 6px}#cnc-recovery-dialog p{margin:0 0 10px}#cnc-recovery-list{display:grid;gap:7px;margin:10px 0}#cnc-recovery-list .cnc-recovery-entry{display:grid;gap:4px;text-align:left;width:100%;white-space:normal;overflow-wrap:anywhere}#cnc-recovery-close{display:block;margin-left:auto}`);document.head.append(style);
+  dialog=el('dialog',{id:'cnc-recovery-dialog','aria-labelledby':'cnc-recovery-title'});dialog.append(el('h2',{id:'cnc-recovery-title'},'Recovery history'),el('p',{class:'small'},'Restore one of the last 10 local draft snapshots. Your current draft is protected first.'));
+  historyList=el('div',{id:'cnc-recovery-list'});dialog.append(historyList);const close=el('button',{id:'cnc-recovery-close',type:'button',class:'btn'},'Close');close.onclick=closeDialog;dialog.append(close);document.body.append(dialog);
+  // Keep a pre-edit checkpoint for full/select-all replacement, cuts and large deletions.
+  editor.addEventListener('beforeinput',()=>{if(!ready||applying||suppress)return;const selected=editor.selectionEnd-editor.selectionStart;
+   if(selected>=32||(selected>0&&selected===editor.value.length))captureNow(true,false);},true);
+  editor.addEventListener('cut',()=>{if(ready)captureNow(true,false);},true);
+  const poll=()=>{if(!ready||applying||suppress)return;captureNow(false,false);};
+  document.addEventListener('cnc-project-updated',()=>{if(!suppress&&!applying){if(ready)queueMicrotask(poll);}});
+  for(const id of ['seek','speed','resolution','cnc-auto-sequence'])$(id)?.addEventListener('change',poll);
+  // Run after existing event handlers so formatting/camera/step changes settle.
+  document.addEventListener('click',e=>{if(e.target.closest('button,summary'))queueMicrotask(poll);});
+  for(const ev of ['pointerup','selectionchange'])document.addEventListener(ev,()=>{if(ready&&(typeof running==='undefined'||!running))queueMicrotask(poll);},{passive:true});
+  const lifecycle=()=>{if(!applying&&!suppress&&(ready||touched)){captureNow(false,true);void flush();}};
+  window.addEventListener('pagehide',lifecycle);document.addEventListener('visibilitychange',()=>{if(document.hidden)lifecycle();});
+  window.addEventListener('blur',()=>{if(ready&&!applying)captureNow(false,false);});
+  // Storage persistence is best-effort and does not disable recovery if denied.
+  let asked=false;const persist=()=>{if(asked)return;asked=true;try{navigator.storage?.persist?.().catch(()=>{});}catch(_){}};
+  document.addEventListener('pointerdown',persist,{once:true,passive:true});document.addEventListener('keydown',persist,{once:true});
+  state=merge(state,readJournal());
+ }
+ async function start(){
+  if(ready)return;
+  // The built-in samples seed first; do not restore until library IDs exist.
+  const journalAtStart=readJournal();let disk=null;try{disk=await readDB();}catch(e){lastError=e.message;}
+  const previous=merge(journalAtStart,disk);state=merge(state,previous);
+  if(!touched&&state.latest){
+   const restored=state.latest;
+   try{restoreDraft(restored);displayMessage='Previous session restored';}
+   catch(e){displayMessage='Recovery available in history';archive(restored);lastError=e.message;}
+  }else if(touched&&previous.latest){archive(previous.latest);}
+  ready=true;const notice=displayMessage;fingerprint='';captureNow(false,!!state.latest||touched);displayMessage=notice;updateStatus();
+  polling=setInterval(()=>{if(!document.hidden&&!applying&&!suppress){captureNow(false,false);}},800);
+ }
+ return {get ready(){return ready;},install,start,noteEdit,afterApply,showHistory,initialized:()=>{startupInitialized=true;},
+  fallback(){if(status&&editor){const row=el('div',{class:'buttons'});const btn=el('button',{class:'btn',type:'button'},'Recovery history');btn.onclick=showHistory;row.append(status,btn);editor.closest('label')?.insertAdjacentElement('afterend',row);}void start().catch(e=>setStatus('Recovery unavailable — '+e.message,true));},
+  checkpoint:()=>captureNow(true,true),touch:()=>captureNow(false,false)};
+})();
+
+
 const css=`
 /* Integrated IndexedDB Programs controls. */
 .cnc-file-picker{display:none!important}
@@ -8068,8 +8336,9 @@ function el(tag,props={},text){const node=document.createElement(tag);for(const 
 function message(text){const n=$('cnc-lib-info');if(n)n.textContent=text||'';}
 function request(mode,callback){return new Promise((resolve,reject)=>{const t=db.transaction(STORE,mode);const req=callback(t.objectStore(STORE));t.oncomplete=()=>resolve(req?.result);t.onerror=()=>reject(t.error||Error('Database transaction failed'));t.onabort=()=>reject(t.error||Error('Database aborted'));});}
 function snapshot(id,name){const settings={};for(const field of dataFields)settings[field]=$(field)?.value??'';return {id,name,code:$('source').value,settings,tools:window.cncTools?.snapshotDraft?.()||[],updatedAt:new Date().toISOString()};}
-function apply(p,skipSceneReset=false){suppress++;try{
-  if(typeof window.cncTools?.restoreSnapshot==='function')window.cncTools.restoreSnapshot(p.tools||[]);
+function apply(p,skipSceneReset=false,recoveryDraft=false){suppress++;try{
+  if(recoveryDraft&&typeof window.cncTools?.restoreRecovery==='function')window.cncTools.restoreRecovery(p.recoveryTools||{records:p.tools||[],removed:[]});
+  else if(typeof window.cncTools?.restoreSnapshot==='function')window.cncTools.restoreSnapshot(p.tools||[]);
   $('source').value=p.code||'';
   for(const field of dataFields)if($(field)&&p.settings?.[field]!==undefined)$(field).value=String(p.settings[field]);
   // Exactly one simulation rebuild, with G-code and tool data already applied.
@@ -8078,13 +8347,16 @@ function apply(p,skipSceneReset=false){suppress++;try{
   document.dispatchEvent(new Event('cnc-program-loaded'));
  }finally{suppress--;}
  dirty=false;current=p.id||'';editRevision++;
- selectCurrent();message('');
+ selectCurrent();message('');recovery.afterApply();
 }
-function hasUnsaved(){return dirty&&!confirm('Discard unsaved changes to this program?');}
+function hasUnsaved(){
+ if(recovery.ready){const protectedDraft=recovery.checkpoint();return !protectedDraft&&dirty&&!confirm('Recovery storage is unavailable. Discard unsaved changes?');}
+ return dirty&&!confirm('Discard unsaved changes to this program?');
+}
 async function refresh(){list=await request('readonly',s=>s.getAll());list.sort((a,b)=>a.name.localeCompare(b.name));const sel=$('cnc-lib-select');if(!sel)return;sel.replaceChildren(new Option('New / unsaved',''));for(const p of list)sel.add(new Option(p.name,p.id));selectCurrent();}
 function selectCurrent(){$('cnc-lib-select').value=current||'';}
 async function openProgram(id){if(busy)return;if(hasUnsaved()){selectCurrent();return;}const p=list.find(x=>x.id===id);if(!p){selectCurrent();return;}busy=true;try{apply(p);}finally{busy=false;}}
-function mark(){if(suppress)return;dirty=true;editRevision++;message('Unsaved changes');}
+function mark(){if(suppress)return;dirty=true;editRevision++;message('Unsaved changes');recovery.noteEdit();}
 async function save(forceAs=false){if(busy)return;if(window.cncAutoUpdate?.getState().importing)return message('Wait for the import to finish before saving');busy=true;try{
  let id=current,name=list.find(p=>p.id===id)?.name||'Untitled program';
  if(forceAs||!id||id.startsWith('sample:')){
@@ -8095,7 +8367,7 @@ async function save(forceAs=false){if(busy)return;if(window.cncAutoUpdate?.getSt
  }
  const saved=snapshot(id,name),revision=editRevision;
  await request('readwrite',s=>s.put(saved));
- current=id;dirty=editRevision!==revision;await refresh();message(dirty?'Unsaved changes':'Saved locally');
+ current=id;dirty=editRevision!==revision;await refresh();message(dirty?'Unsaved changes':'Saved locally');recovery.touch();
  }finally{busy=false;}}
 async function newProgram(){if(busy||hasUnsaved())return;apply({id:'',name:'New program',code:'',settings:{stockshape:'rect',threadsurface:'auto',sx:'60',sy:'60',sz:'15',ox:'30',oy:'30',oz:'0'},tools:[{number:1,type:'Flat end mill',diameter:10,fluteLength:20,angle:90,pitch:1,tipDiameter:0}]});message('New program');}
 async function rename(){if(busy)return;if(!current||current.startsWith('sample:'))return message('Save a copy of this sample to rename it');const p=list.find(x=>x.id===current);if(!p)return;const entered=prompt('Rename program:',p.name);if(!entered?.trim())return;p.name=entered.trim().slice(0,100);p.updatedAt=new Date().toISOString();await request('readwrite',s=>s.put(p));await refresh();message('Renamed');}
@@ -8124,13 +8396,14 @@ function captureBuiltInSample(kind){if(kind==='drill')cncLoadDrillTest();else cn
 async function seedSamples(){const currentIds=new Set(list.map(p=>p.id));if(samples.every(([kind])=>currentIds.has('sample:'+kind)))return;
  message('Preparing built-in samples…');
  const original=snapshot(current,'Current'),wasDirty=dirty,pending=[];
+ original.recoveryTools=window.cncTools?.snapshotRecovery?.();
  // Capture and restore in one task so samples never become the startup program.
  // Restore before waiting for storage, preserving any draft already being typed.
  suppress++;
  try{
   for(const [kind] of samples){if(currentIds.has('sample:'+kind))continue;pending.push(captureBuiltInSample(kind));}
  }finally{
-  try{apply(original,true);}finally{dirty=wasDirty;suppress--;}
+  try{apply(original,true,true);}finally{dirty=wasDirty;suppress--;}
  }
  for(const p of pending)await request('readwrite',s=>s.put(p));
  await refresh();
@@ -8142,9 +8415,10 @@ async function start(){const src=$('source'),picker=document.querySelector('.cnc
  const sel=el('select',{id:'cnc-lib-select','aria-label':'Saved CNC programs'});sel.add(new Option('New / unsaved',''));bar.append(sel);
  const n=el('button',{type:'button',id:'cnc-lib-new',class:'btn'},'+ New');const saveButton=el('button',{type:'button',id:'cnc-lib-save',class:'btn primary'},'Save');bar.append(n,saveButton);
  const menu=el('details',{class:'cnc-lib-menu',id:'cnc-lib-menu'});menu.append(el('summary',{'aria-label':'More program actions',title:'More program actions'},'•••'));
- const pop=el('div',{class:'cnc-lib-pop'});for(const [id,label] of [['save-as','Save As'],['rename','Rename'],['duplicate','Duplicate'],['delete','Delete'],['export','Export .nc'],['backup','Backup project'],['import','Import file']])pop.append(el('button',{type:'button',id:'cnc-lib-'+id},label));menu.append(pop);bar.append(menu);
+ const pop=el('div',{class:'cnc-lib-pop'});for(const [id,label] of [['save-as','Save As'],['rename','Rename'],['duplicate','Duplicate'],['delete','Delete'],['export','Export .nc'],['backup','Backup project'],['import','Import file'],['recovery','Recovery history']])pop.append(el('button',{type:'button',id:'cnc-lib-'+id},label));menu.append(pop);bar.append(menu);
  bar.append(el('span',{id:'cnc-lib-info',class:'cnc-lib-info','aria-live':'polite'},''));
  picker.insertAdjacentElement('beforebegin',bar);
+ recovery.install(bar);
  const oldSample=$('cnc-sample-program');if(oldSample)oldSample.closest('label')?.setAttribute('hidden','');
  sel.addEventListener('change',()=>openProgram(sel.value).catch(e=>message('Error: '+e.message)));
  n.addEventListener('click',()=>newProgram().catch(e=>message('Error: '+e.message)));
@@ -8153,6 +8427,7 @@ async function start(){const src=$('source'),picker=document.querySelector('.cnc
  const libraryUpload=el('input',{type:'file',id:'cnc-lib-upload',accept:'.nc,.tap,.txt,.gcode,.cnc,.ngc,.docx,.doc,.pdf,.json',hidden:''});
  bar.append(libraryUpload);
  setMenuAction(menu,'cnc-lib-import',()=>libraryUpload.click());
+ setMenuAction(menu,'cnc-lib-recovery',recovery.showHistory);
 
  // A desktop sidebar panel has overflow:hidden. Move the menu to document.body
  // while it is open, so neither the editor nor the adjacent 3D pane can clip it.
@@ -8202,14 +8477,16 @@ async function start(){const src=$('source'),picker=document.querySelector('.cnc
 
 
  libraryUpload.addEventListener('change',async()=>{try{await importProgram(libraryUpload.files?.[0]);}catch(e){message('Import failed: '+e.message)}finally{libraryUpload.value='';}});
- src.addEventListener('input',mark);for(const field of dataFields)$(field)?.addEventListener('input',mark);
+ src.addEventListener('input',mark);for(const field of dataFields){$(field)?.addEventListener('input',mark);$(field)?.addEventListener('change',()=>recovery.touch());}
  document.addEventListener('cnc-tools-change',mark);
  // The integrated app starts blank; do not erase input entered during startup.
  if(src.value==='')await newProgram();else mark();
+ recovery.initialized();
  const opening=indexedDB.open(DB_NAME,1);
- db=await new Promise((resolve,reject)=>{opening.onupgradeneeded=()=>{if(!opening.result.objectStoreNames.contains(STORE))opening.result.createObjectStore(STORE,{keyPath:'id'})};opening.onsuccess=()=>resolve(opening.result);opening.onerror=()=>reject(opening.error)});
+ db=await new Promise((resolve,reject)=>{opening.onupgradeneeded=()=>{if(!opening.result.objectStoreNames.contains(STORE))opening.result.createObjectStore(STORE,{keyPath:'id'})};opening.onsuccess=()=>resolve(opening.result);opening.onerror=()=>reject(opening.error);opening.onblocked=()=>reject(Error('Program library database blocked'))});
  await refresh();await seedSamples();
  message(dirty?'Unsaved changes':'New program');
+ await recovery.start();
 }
 // Imported files begin with uncut stock, playback at the start and a fresh
 // 3D camera. Never run this on ordinary editor changes or subprogram edits.
@@ -8228,6 +8505,7 @@ function boot(){start().catch(err=>{
  $('cnc-sample-program')?.closest('label')?.removeAttribute('hidden');
  const picker=document.querySelector('.cnc-file-picker');if(picker)picker.style.display='';
  if($('loadstatus'))$('loadstatus').textContent='Saved programs unavailable: '+err.message+'. You can still import files or open samples.';
+ recovery.fallback();
 });}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>setTimeout(boot,50));else setTimeout(boot,50);
 })();
