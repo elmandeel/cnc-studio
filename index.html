@@ -1659,7 +1659,7 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
   const locations=cncSourceLocations(blocks);
   blocks=blocks.split(/\r?\n/).map((line,i)=>({line,sourceLine:i+1,location:locations[i],origin:'Main'}));
  }
- const output=[];let cycle=null,x=0,y=0,z=50,rpm=0,feed=100,abs=true,units=1;
+ const output=[];let cycle=null,returnMode=98,x=0,y=0,z=50,rpm=0,feed=100,abs=true,units=1;
  const shift={x:0,y:0,z:0};
  const word=(line,k)=>{const m=new RegExp(k+'\\s*([-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))','i').exec(line);return m?Number(m[1]):null;};
  // The tracker is in mm; generated words remain in the active G20/G21 units.
@@ -1675,7 +1675,9 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
   const words=[...line.matchAll(/([A-Za-z])\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))/g)];
   const g=words.filter(w=>w[1].toUpperCase()==='G').map(w=>Number(w[2]));
   const m=words.filter(w=>w[1].toUpperCase()==='M').map(w=>Number(w[2]));
-  if(/^O\s*\d+\s*$/i.test(line)||m.some(v=>[2,30,99].includes(v))){cycle=null;emit(raw);continue;}
+  // EMCO FANUC 31i Mill E25: Group 10 return mode is independent of the canned cycle.
+  for(const v of g)if(v===98||v===99)returnMode=v;
+  if(/^O\s*\d+\s*$/i.test(line)||m.some(v=>[2,30,99].includes(v))){cycle=null;if(m.some(v=>[2,30].includes(v)))returnMode=98;emit(raw);continue;}
   const toolChange=m.includes(6),referenceReturn=g.includes(28);
   if(toolChange){cycle=null;z=CNC_TOOL_CHANGE_Z-shift.z;}
   if(g.some(v=>[0,1,2,3,28].includes(v)))cycle=null;
@@ -1703,13 +1705,18 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
    continue;
   }
   const code=g.find(v=>v===83||v===84);
-  if(code!==undefined)cycle={kind:code,depth:word(line,'Z'),r:word(line,'R'),q:word(line,'Q'),pitch:word(line,'F'),g98:g.includes(98),initial:z};
+  if(code!==undefined){
+   // Reissuing a cycle does not replace its original initial plane with the current R plane.
+   const previous=cycle,initial=previous?.initial??z,same=previous?.kind===code;
+   const data=k=>word(line,k)??(same?previous[{Z:'depth',R:'r',Q:'q',F:'pitch'}[k]]:null);
+   cycle={kind:code,depth:data('Z'),r:data('R'),q:data('Q'),pitch:data('F'),initial};
+  }
   if(cycle&&(code!==undefined||!g.some(v=>[0,1,2,3,80,81,82,85,90,91].includes(v))&&(word(line,'X')!==null||word(line,'Y')!==null))){
    const nx=word(line,'X'),ny=word(line,'Y');
    if(nx!==null)x=abs?nx*units:x+nx*units;if(ny!==null)y=abs?ny*units:y+ny*units;
-   const target=cycle.depth*units,R=cycle.r*units,ret=cycle.g98?cycle.initial:R;
+   const target=cycle.depth*units,R=cycle.r*units,ret=returnMode===98?cycle.initial:R;
    if(!Number.isFinite(target)||!Number.isFinite(R)||target>=R){emit('(INVALID CANNED CYCLE '+raw+')');continue;}
-   emit('(ORIGINAL '+line+')');emit('G90 G0 X'+fmt(x)+' Y'+fmt(y)+' Z'+fmt(cycle.initial));emit('G0 Z'+fmt(R));
+   emit('(ORIGINAL '+line+')');emit('G90 G0 X'+fmt(x)+' Y'+fmt(y)+' Z'+fmt(z));emit('G0 Z'+fmt(R));
    if(cycle.kind===83){const q=Math.max(.1,Math.abs((cycle.q||4)*units));let d=R;while(d>target+1e-7){d=Math.max(target,d-q);emit('G1 Z'+fmt(d)+' F'+fmt(feed));if(d>target)emit('G0 Z'+fmt(R));}}
    else {const pitch=cycle.pitch===null?1:cycle.pitch*units;const tapFeed=Math.max(.01,rpm*pitch);emit('(G84 TAP ENTRY PITCH '+Number(pitch.toFixed(5))+' MM REV; RPM '+rpm+')');emit('G1 Z'+fmt(target)+' F'+fmt(tapFeed));emit('(G84 SPINDLE REVERSE M4 - SYNCHRONIZED RETRACT APPROXIMATION)');emit('M4');emit('G1 Z'+fmt(R)+' F'+fmt(tapFeed));emit('M3');}
    emit('G0 Z'+fmt(ret));z=ret;continue;
@@ -1741,7 +1748,7 @@ function parse(workOrigin=origin,referencePosition=CNC_REFERENCE_DEFAULT){
   else if(v===20)s.units=25.4;else if(v===21)s.units=1;
   else if([17,18,19].includes(v))s.plane=v;
   else if(v===41||v===42)s.comp=v;else if(v===40)s.comp=0;
-  else if([28,54,43,80,94,97].includes(v)){}
+  else if([28,54,43,80,94,97,98,99].includes(v)){}
   else if(v===52||v===53){}
    else warn.push(label+': G'+v+' not yet geometrically implemented');
  }
