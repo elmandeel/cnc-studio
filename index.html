@@ -7014,7 +7014,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden && typeof 
    if(!code.trim()||/;\s*$/.test(code))return line;
    // Never terminate a newly generated N-only line or an incomplete motion
    // instruction such as N140 G1. Wait until the actual block is written.
-   const body=code.replace(/^\s*\/\s*/,'').replace(/^\s*N\s*\d+\b/i,'').trim();
+   const body=code.replace(/^\s*\/\s*/,'').replace(/^\s*N\s*\d+(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d))/i,'').trim();
    if(!body||/^[Gg]\s*(?:0?[0123])\s*$/.test(body))return line;
    // Also leave partial address words unfinished until the next edit.
    if(/(?:^|\s)[A-Za-z]\s*[-+]?\s*$/.test(body))return line;
@@ -7070,7 +7070,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden && typeof 
  const enabled=document.getElementById('cnc-auto-sequence');
  if(!editor||!enabled)return;
  // Only manual keystrokes are numbered. File imports and pasted programs stay intact.
- const seq=/^\s*N(\d+)\b/i;
+ const seq=/^\s*N\s*(\d+)(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d))/i;
  function nextNumber(before,after){
    // Number blocks only within their own O-program section. An O subprogram
    // below the caret must never consume the main program's available N labels.
@@ -7080,12 +7080,12 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden && typeof 
      if(/^\s*O\s*\d+\s*;?\s*$/i.test(priorLines[i])){boundary=i+1;break;}
    }
    const ownPrevious=priorLines.slice(boundary).join('\n');
-   const matches=[...ownPrevious.matchAll(/^\s*N(\d+)\b/gim)];
+   const matches=[...ownPrevious.matchAll(/^\s*N\s*(\d+)(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d))/gim)];
    const last=matches.length?Number(matches[matches.length-1][1]):0;
    // Only examine N blocks until the next O-program declaration.
    const nextProgram=after.search(/(?:^|\n)\s*O\s*\d+\s*;?\s*(?=\n|$)/i);
    const currentSection=nextProgram>=0?after.slice(0,nextProgram):after;
-   const upcoming=currentSection.match(/(?:^|\n)\s*N(\d+)\b/i);
+   const upcoming=currentSection.match(/(?:^|\n)\s*N\s*(\d+)(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d))/i);
    if(upcoming){
      const upper=Number(upcoming[1]),candidate=last+1;
      return candidate<upper?candidate:null;
@@ -7208,9 +7208,9 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
  'use strict';
  const editor=document.getElementById('source');
  if(!editor)return;
- const codeStart=/^(?:N\s*\d+\b|O\s*\d+\b|[GMT]\s*[+-]?(?:\d|\.\d)|[XYZIJKRFDHSPQLABC]\s*[+-]?(?:\d|\.\d))/i;
- const numbered=/^N\s*(\d+)\b/i;
- const header=/^O\s*\d+\s*;?$/i;
+ const codeStart=/^(?:N\s*\d+(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d))|O\s*\d+\b|[GMT]\s*[+-]?(?:\d|\.\d)|[XYZIJKRFDHSPQLABC]\s*[+-]?(?:\d|\.\d))/i;
+ const numbered=/^N\s*(\d+)(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d))/i;
+ const header=/^O\s*\d+\s*;?\s*(?:\([^()\r\n]*\)\s*)*;?\s*$/i;
  function cleanup(value){
   return String(value||'').normalize('NFKC')
    .replace(/[\uFEFF\u200B-\u200D\u2060]/g,'')
@@ -7218,7 +7218,7 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
    .replace(/\u00A0/g,' ')
    .replace(/\r\n?|\u2028|\u2029/g,'\n')
    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'')
-   .replace(/[ \t]*;[ \t]*(?=(?:N\s*\d+|O\s*\d+|G\s*\d+|M\s*\d+)\b)/gi,';\n');
+   .replace(/\([^)\n]*\)|[ \t]*;[ \t]*(?=(?:N\s*\d+|O\s*\d+|G\s*\d+|M\s*\d+)(?=\b|[A-Z]\s*[+-]?(?:\d|\.\d)))/gi,m=>m[0]==='('?m:';\n');
  }
  function tidy(raw){
   let line=raw.replace(/^\s*(?:(?:[•●▪■◦‣])\s*|(?:\d{1,3}[.)])\s+(?=[NOGMTXYZ]))/i,'').trim();
@@ -7230,8 +7230,8 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
   const comment=line.indexOf('(');
   let code=(comment<0?line:line.slice(0,comment)).replace(/\s+/g,' ').trim();
   const tail=comment<0?'':line.slice(comment).trim();
-  // Packed addresses (G01X10Y20) remain valid; do not modify their values.
-  code=code.toUpperCase();
+  // Separate adjacent numeric address words without changing their values.
+  code=code.toUpperCase().replace(/([A-Z]\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+))(?=[A-Z]\s*[+-]?(?:\d|\.\d))/g,'$1 ');
   if(!code)return tail||null;
   if(!header.test(code)){
    code=window.cncCompleteSemicolonLine?.(code)||code;
@@ -7270,13 +7270,13 @@ body.cnc-program-3d #workspaces:not(.focus-2d):not(.focus-3d)>.view:last-child{d
    if(existing){prior=Number(existing[1]);continue;}
    if(!row||row==='%'||/^\(.*\)$/.test(row))continue;
    // Next existing N inside this pasted O-program takes priority.
-   let next=null;
+   let next=null,sectionEnds=false;
    for(let j=i+1;j<rows.length;j++){
-    if(header.test(rows[j]))break;
+    if(header.test(rows[j])){sectionEnds=true;break;}
     const m=numbered.exec(rows[j]);
     if(m){next=Number(m[1]);break;}
    }
-   if(next===null)next=upcomingNumber(after);
+   if(next===null&&!sectionEnds)next=upcomingNumber(after);
    const candidate=next!==null?prior+1:Math.floor(prior/5)*5+5;
    if(next!==null&&candidate>=next)continue; // No safe label in this gap.
    row='N'+candidate+' '+row;
