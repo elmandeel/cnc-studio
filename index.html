@@ -1662,7 +1662,7 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
  const output=[];let cycle=null,returnMode=98,x=0,y=0,z=50,rpm=0,feed=100,abs=true,units=1;
  const shift={x:0,y:0,z:0};
  const word=(line,k)=>{const m=new RegExp(k+'\\s*([-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))','i').exec(line);return m?Number(m[1]):null;};
- // The tracker is in mm; generated words remain in the active G20/G21 units.
+ // The tracker and resolved cycle planes are in mm; emitted words use G20/G21.
  const fmt=v=>Number((v/units).toFixed(units===1?5:12));
  let item;
  const emit=line=>{
@@ -1683,8 +1683,8 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
   if(g.some(v=>[0,1,2,3,28].includes(v)))cycle=null;
   if(g.includes(21))units=1;if(g.includes(20))units=25.4;
   if(g.includes(90))abs=true;if(g.includes(91))abs=false;
-  // G80 may accompany G28 (or M6); retain the reference-return block intact.
-  if(g.includes(80)){cycle=null;if(!toolChange&&!referenceReturn){emit('(G80 canned cycle cancelled)');continue;}}
+  // Keep G80's companion words (especially G90/G91 and G0/XYZ) for the parser.
+  if(g.includes(80))cycle=null;
   if(g.includes(52)){
    for(const axis of ['x','y','z']){
     const value=word(line,axis.toUpperCase());if(value===null)continue;
@@ -1695,7 +1695,7 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
    emit(raw);continue;
   }
   const speed=word(line,'S');if(speed!==null)rpm=speed;
-  const f=word(line,'F');if(f!==null&&!cycle)feed=f*units;
+  const f=word(line,'F');if(f!==null&&(!cycle||cycle.kind===83))feed=f*units;
   if(referenceReturn){
    emit(raw);
    // Only selected axes change. The endpoint bypasses work/local offsets.
@@ -1708,18 +1708,30 @@ function cncExpandDrillingCycles(blocks,workOrigin={x:0,y:0,z:0},referencePositi
   if(code!==undefined){
    // Reissuing a cycle does not replace its original initial plane with the current R plane.
    const previous=cycle,initial=previous?.initial??z,same=previous?.kind===code;
-   const data=k=>word(line,k)??(same?previous[{Z:'depth',R:'r',Q:'q',F:'pitch'}[k]]:null);
-   cycle={kind:code,depth:data('Z'),r:data('R'),q:data('Q'),pitch:data('F'),initial};
+   cycle=same?{...previous}:{kind:code,depth:null,r:null,q:null,pitch:null,initial};
   }
-  if(cycle&&(code!==undefined||!g.some(v=>[0,1,2,3,80,81,82,85,90,91].includes(v))&&(word(line,'X')!==null||word(line,'Y')!==null))){
+  if(cycle&&(code!==undefined||!g.some(v=>[0,1,2,3,80,81,82,85].includes(v))&&['X','Y','Z','R'].some(k=>word(line,k)!==null))){
+   const rWord=word(line,'R'),zWord=word(line,'Z'),qWord=word(line,'Q');
+   // EMCO 31i Mill E25/E29 and FANUC B-64484EN-2/02 section 5.1:
+   // G91 R is initial-plane -> R, and G91 Z is R -> hole bottom.
+   // Resolve supplied planes once. Omitted values must not drift after G99,
+   // or be reinterpreted when a later hole changes G90/G91.
+   if(rWord!==null)cycle.r=abs?rWord*units:cycle.initial+rWord*units;
+   const R=cycle.r===null?0:cycle.r; // Preserve the existing omitted-R default.
+   if(zWord!==null)cycle.depth=abs?zWord*units:R+zWord*units;
+   if(qWord!==null)cycle.q=qWord;
+   if(f!==null)cycle.pitch=f;
    const nx=word(line,'X'),ny=word(line,'Y');
    if(nx!==null)x=abs?nx*units:x+nx*units;if(ny!==null)y=abs?ny*units:y+ny*units;
-   const target=cycle.depth*units,R=cycle.r*units,ret=returnMode===98?cycle.initial:R;
+   const target=cycle.depth===null?0:cycle.depth,ret=returnMode===98?cycle.initial:R;
    if(!Number.isFinite(target)||!Number.isFinite(R)||target>=R){emit('(INVALID CANNED CYCLE '+raw+')');continue;}
    emit('(ORIGINAL '+line+')');emit('G90 G0 X'+fmt(x)+' Y'+fmt(y)+' Z'+fmt(z));emit('G0 Z'+fmt(R));
    if(cycle.kind===83){const q=Math.max(.1,Math.abs((cycle.q||4)*units));let d=R;while(d>target+1e-7){d=Math.max(target,d-q);emit('G1 Z'+fmt(d)+' F'+fmt(feed));if(d>target)emit('G0 Z'+fmt(R));}}
    else {const pitch=cycle.pitch===null?1:cycle.pitch*units;const tapFeed=Math.max(.01,rpm*pitch);emit('(G84 TAP ENTRY PITCH '+Number(pitch.toFixed(5))+' MM REV; RPM '+rpm+')');emit('G1 Z'+fmt(target)+' F'+fmt(tapFeed));emit('(G84 SPINDLE REVERSE M4 - SYNCHRONIZED RETRACT APPROXIMATION)');emit('M4');emit('G1 Z'+fmt(R)+' F'+fmt(tapFeed));emit('M3');}
-   emit('G0 Z'+fmt(ret));z=ret;continue;
+   emit('G0 Z'+fmt(ret));
+   // G90 is an internal expansion detail, not a change to the user's modal state.
+   if(!abs)emit('G91');
+   z=ret;continue;
   }
   emit(raw);
   for(const axis of ['x','y','z']){
