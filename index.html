@@ -935,6 +935,14 @@ function syncFromCode(source){
   }
   if(/\bM\s*(?:02|2|30)\b/.test(line))programEnded=true;
  }
+ // Remove only the legacy starter T1 placeholder (the exact old New
+ // Program default), never a customized tool or a referenced T1. New blank
+ // programs begin with no predefined tools.
+ const unusedLegacyT1=referenced.size>0&&!referenced.has(1)&&records.find(r=>
+  Number(r.number)===1&&r.type==='Flat end mill'&&
+  Number(r.diameter)===10&&Number(r.fluteLength)===20&&
+  Number(r.angle)===90&&Number(r.pitch)===1&&Number(r.tipDiameter)===0);
+ if(unusedLegacyT1)records=records.filter(r=>r!==unusedLegacyT1);
  const missing=[];
  for(const [n,hint] of referenced){
   if(removedNumbers.has(n)||records.some(r=>Number(r.number)===n))continue;
@@ -944,10 +952,10 @@ function syncFromCode(source){
    pitch:1,tipDiameter:0});
   missing.push({number:n,type});
  }
- if(missing.length){
+ if(missing.length||unusedLegacyT1){
   records.sort((a,b)=>Number(a.number)-Number(b.number));
   renderRows();
-  $('toolstatus').textContent='Auto-created '+missing.map(t=>'T'+t.number+' ('+t.type+')').join(', ')+
+  $('toolstatus').textContent=(unusedLegacyT1?'Removed unused starter T1. ':'')+'Auto-created '+missing.map(t=>'T'+t.number+' ('+t.type+')').join(', ')+
    ' from G-code. Default dimensions are illustrative: verify and edit tool sizes.';
  }
  return missing;
@@ -8656,7 +8664,7 @@ async function save(forceAs=false){if(busy)return;await flushAutoSave();if(windo
  await request('readwrite',s=>s.put(saved));
  current=id;dirty=editRevision!==revision;await refresh();message(dirty?'Unsaved changes':'Saved locally');recovery.touch();
  }finally{busy=false;}}
-async function newProgram(){if(busy)return;await flushAutoSave();if(hasUnsaved())return;apply({id:'',name:'New program',code:'',settings:{stockshape:'rect',threadsurface:'auto',sx:'60',sy:'60',sz:'15',ox:'30',oy:'30',oz:'0'},tools:[{number:1,type:'Flat end mill',diameter:10,fluteLength:20,angle:90,pitch:1,tipDiameter:0}]});message('New program');}
+async function newProgram(){if(busy)return;await flushAutoSave();if(hasUnsaved())return;apply({id:'',name:'New program',code:'',settings:{stockshape:'rect',threadsurface:'auto',sx:'60',sy:'60',sz:'15',ox:'30',oy:'30',oz:'0'},tools:[]});message('New program');}
 async function rename(){if(busy)return;await flushAutoSave();if(!current||current.startsWith('sample:'))return message('Save a copy of this sample to rename it');const p=list.find(x=>x.id===current);if(!p)return;const entered=prompt('Rename program:',p.name);if(!entered?.trim())return;p.name=entered.trim().slice(0,100);p.updatedAt=new Date().toISOString();await request('readwrite',s=>s.put(p));await refresh();message('Renamed');}
 async function duplicate(){await save(true);}
 async function remove(){if(busy||!current)return;await flushAutoSave();if(current.startsWith('sample:'))return message('Built-in samples cannot be deleted');if(!confirm('Delete this saved program from this browser?'))return;await request('readwrite',s=>s.delete(current));current='';await refresh();await newProgram();message('Deleted saved program');}
