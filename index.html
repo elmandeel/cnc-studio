@@ -896,6 +896,63 @@ function ensure(steps){const requested=new Set();for(const step of steps){for(co
  for(const n of missing)records.push({number:n,type:'Flat end mill',diameter:10,fluteLength:20,angle:90,pitch:1,tipDiameter:0});
  if(missing.length){$('toolstatus').textContent='Added '+missing.map(n=>'T'+n).join(', ')+' at default Ø10 mm. Edit their dimensions; changes update automatically.';renderRows();}
 }
+// Live code-to-tool library synchronization. This only CREATES missing tool
+// slots: typed T commands, H/D registers and inferred cycles never overwrite
+// an existing cutter, its diameter, or manually chosen type.
+function syncFromCode(source){
+ const referenced=new Map(), rows=String(source||'').split(/\r?\n/);
+ let selected=0,programEnded=false;
+ const hints=extractToolHints('',source);
+ const descriptions=new Map(hints.filter(h=>h.type).map(h=>[h.number,h.type]));
+ for(const raw of rows){
+  const comment=(raw.match(/\([^)]*\)/g)||[]).join(' ');
+  const line=raw.replace(/\([^)]*\)/g,'').replace(/;.*$/,'').trim().toUpperCase();
+  if(!line||line==='%'||/^O\s*\d+\s*;?$/.test(line)){
+   if(/^O\s*\d+/.test(line)){selected=0;programEnded=false;}
+   continue;
+  }
+  if(programEnded)continue;
+  // Recognize compact FANUC addresses, e.g. N10T2H2D2M6G43.
+  // Do not interpret N, H, or D numbers as cutting-tool identifiers.
+  const words=[...line.matchAll(/([A-Z])\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))/g)];
+  const toolWords=words.filter(m=>m[1]==='T');
+  for(const w of toolWords){
+   const n=Number(w[2]);
+   if(!Number.isInteger(n)||n<0||n>9999)continue;
+   if(n===0){selected=0;continue;}
+   selected=n;
+   if(!referenced.has(n))referenced.set(n,{type:null,source:'T'+n});
+   const described=inferTool(comment);
+   if(described)referenced.get(n).type=described;
+  }
+  const g=words.filter(m=>m[1]==='G').map(m=>Number(m[2]));
+  // Only infer a newly created tool's type when its usage clearly indicates
+  // drilling or tapping. G83 means a peck drill, G84 a tap.
+  if(selected&&referenced.has(selected)){
+   const inferred=g.includes(84)?'Tap':
+    g.includes(83)||g.includes(81)||g.includes(82)||g.includes(73)?'Twist drill':null;
+   if(inferred&&!referenced.get(selected).type)referenced.get(selected).type=inferred;
+  }
+  if(/\bM\s*(?:02|2|30)\b/.test(line))programEnded=true;
+ }
+ const missing=[];
+ for(const [n,hint] of referenced){
+  if(removedNumbers.has(n)||records.some(r=>Number(r.number)===n))continue;
+  const type=descriptions.get(n)||hint.type||'Flat end mill';
+  records.push({number:n,type,diameter:10,fluteLength:20,
+   angle:type==='Twist drill'?118:type==='Thread mill'?60:90,
+   pitch:1,tipDiameter:0});
+  missing.push({number:n,type});
+ }
+ if(missing.length){
+  records.sort((a,b)=>Number(a.number)-Number(b.number));
+  renderRows();
+  $('toolstatus').textContent='Auto-created '+missing.map(t=>'T'+t.number+' ('+t.type+')').join(', ')+
+   ' from G-code. Default dimensions are illustrative: verify and edit tool sizes.';
+ }
+ return missing;
+}
+
 function name(n){return committedRecords.find(r=>Number(r.number)===Number(n))?.type||'Unspecified';}
 function setClasswork2(){removedNumbers.clear();records=[{number:1,type:'Face mill',diameter:50,fluteLength:20,angle:90,pitch:1,tipDiameter:0},{number:2,type:'Flat end mill',diameter:6,fluteLength:20,angle:90,pitch:1,tipDiameter:0},{number:3,type:'Chamfer mill',diameter:16,fluteLength:20,angle:90,pitch:1,tipDiameter:4}];renderRows();$('toolstatus').textContent='CW2: T1 Ø50 face, T2 Ø6 end, T3 Ø16 chamfer. Chamfer section uses a tapered, depth-sliced approximation.';}
 function setClasswork2023(){removedNumbers.clear();
@@ -1048,7 +1105,7 @@ records=seed();commit();renderRows();
 
 
 function clearForImport(){records=[];removedNumbers.clear();renderRows();}
- window.cncTools={snapshotRecovery,restoreRecovery,restoreSnapshot,clearForImport,collect,ensure,name,resetExample,setDrillingTestTools,setClasswork2,setClasswork2023,mergeFromDocument,extractToolHints,snapshotDraft,validate,commit,validateProgram,get:number=>{const r=committedRecords.find(t=>t.number===Number(number));return r?{...r}:null;}};
+ window.cncTools={snapshotRecovery,restoreRecovery,restoreSnapshot,clearForImport,collect,ensure,syncFromCode,name,resetExample,setDrillingTestTools,setClasswork2,setClasswork2023,mergeFromDocument,extractToolHints,snapshotDraft,validate,commit,validateProgram,get:number=>{const r=committedRecords.find(t=>t.number===Number(number));return r?{...r}:null;}};
 })();
 </script>
 <script>
@@ -7493,6 +7550,13 @@ body.cnc-program-3d #workspaces.cnc-split-view>.view .viewport{
   activeImport=null;importId++;cncImportSerial++;
  }
  function schedule(reason='edit',delay=450){
+  // Keep the visible Tool Library in sync as soon as a T address is typed.
+  // No cnc-tools-change notification here: that would incorrectly clear
+  // the editing cursor and could trigger a redundant auto-update cycle.
+  if(reason==='program'&&!activeImport&&!composing){
+   try{window.cncTools.syncFromCode(editor.value);}
+   catch(err){console.warn('[CNC Studio] Live tool scan:',err);}
+  }
   // Preserve manual editing intent across input, Enter, auto-numbering and
   // semicolon normalization. Setup/library changes intentionally clear it.
   if(reason==='program'){
