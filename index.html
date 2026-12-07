@@ -8593,6 +8593,11 @@ function uniqueName(name){
   label=base.slice(0,Math.max(1,96-String(n).length))+' ('+(n++)+')';
  return label;
 }
+// Sample settings may change during simulation without creating a named copy.
+function sampleHasCodeEdits(id){
+ const sample=list.find(p=>p.id===id);
+ return typeof sample?.code==='string'&&$('source').value!==sample.code.replace(/\r\n?/g,'\n');
+}
 function putAuto(project){
  const task=autoSaveChain.catch(()=>{}).then(()=>request('readwrite',store=>store.put(project)));
  autoSaveChain=task;
@@ -8603,6 +8608,7 @@ async function autoSaveNow(){
  if(!autoSaveReady||!db||suppress||window.cncAutoUpdate?.getState?.().importing)return;
  if(!current&&!$('source').value.trim())return;
  const prior=current,original=list.find(p=>p.id===prior),fromSample=prior.startsWith('sample:');
+ if(fromSample&&!sampleHasCodeEdits(prior))return message('Edit the sample G-code to save a My Version copy');
  const id=(!prior||fromSample)?uid():prior;
  const name=fromSample?uniqueName((original?.name||'Sample')+' - My Version'):
   original?.name||'Untitled program';
@@ -8661,6 +8667,7 @@ async function openProgram(id){if(busy)return;await flushAutoSave();if(hasUnsave
 function mark(){if(suppress)return;dirty=true;editRevision++;message('Saving locally…');recovery.noteEdit();scheduleAutoSave();}
 async function save(forceAs=false){if(busy)return;await flushAutoSave();if(window.cncAutoUpdate?.getState().importing)return message('Wait for the import to finish before saving');busy=true;try{
  let id=current,name=list.find(p=>p.id===id)?.name||'Untitled program';
+  if(id.startsWith('sample:')&&!sampleHasCodeEdits(id))return message('Edit the sample G-code to save a My Version copy');
  if(forceAs||!id||id.startsWith('sample:')){
   const suggested=id.startsWith('sample:')?name+' - My Version':name;
   const entered=prompt('Save program as:',suggested);
